@@ -74,7 +74,7 @@ type node struct {
 	children map[string]*node
 	handlers []*nodeHandler
 
-	mu sync.Mutex
+	mu sync.RWMutex
 }
 
 // purgeDeleted removes the handlers that were cancelled from the node.
@@ -88,6 +88,57 @@ func (n *node) purgeDeleted() {
 	n.handlers = slices.DeleteFunc(n.handlers, func(h *nodeHandler) bool {
 		return h.deleted.Load()
 	})
+}
+
+// child returns the child node for the key part, if it is registered.
+//
+// The child node is looked up under the lock, so a concurrent registration of
+// the same child is safe.
+func (n *node) child(part string) (*node, bool) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	child, ok := n.children[part]
+
+	return child, ok
+}
+
+// ensureChild returns the child node for the key part, creating it if it is
+// not registered yet.
+//
+// The child node is looked up and created under the lock, so two concurrent
+// registrations of the same child share one node.
+func (n *node) ensureChild(part string) *node {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if child, ok := n.children[part]; ok {
+		return child
+	}
+
+	child := newNode()
+	n.children[part] = child
+
+	return child
+}
+
+// registeredHandlers returns the handlers registered for the node.
+//
+// The handlers are copied under the lock, so a concurrent registration of a
+// handler does not affect the returned slice.
+func (n *node) registeredHandlers() []*nodeHandler {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	return slices.Clone(n.handlers)
+}
+
+// hasChildren reports whether the node has child nodes.
+func (n *node) hasChildren() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	return len(n.children) > 0
 }
 
 func newNode() *node {
@@ -150,12 +201,7 @@ func (d *dispatcher) ListenWithPriority(keyPattern string, handler pkgdispatcher
 
 	node := d.root
 	for k := range d.splitKey(keyPattern) {
-		if _, ok := node.children[k]; !ok {
-			node.mu.Lock()
-			node.children[k] = newNode()
-			node.mu.Unlock()
-		}
-		node = node.children[k]
+		node = node.ensureChild(k)
 	}
 
 	h := nodeHandler{
@@ -187,10 +233,10 @@ func (d *dispatcher) Dispatch(ctx context.Context, key string, payload ...any) e
 			node := stack[0]
 			stack = stack[1:]
 
-			if wild, ok := node.children[wm]; ok {
+			if wild, ok := node.child(wm); ok {
 				wild.purgeDeleted()
-				handlers = append(handlers, wild.handlers...)
-				if len(wild.children) > 0 {
+				handlers = append(handlers, wild.registeredHandlers()...)
+				if wild.hasChildren() {
 					stack = append(stack, wild)
 				}
 			}
@@ -199,16 +245,16 @@ func (d *dispatcher) Dispatch(ctx context.Context, key string, payload ...any) e
 				continue
 			}
 
-			if next, ok := node.children[k]; ok {
+			if next, ok := node.child(k); ok {
 				stack = append(stack, next)
 			}
 		}
 	}
 
 	for _, node := range stack {
-		if len(node.children) == 0 {
+		if !node.hasChildren() {
 			node.purgeDeleted()
-			handlers = append(handlers, node.handlers...)
+			handlers = append(handlers, node.registeredHandlers()...)
 		}
 	}
 
