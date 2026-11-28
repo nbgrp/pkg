@@ -717,3 +717,59 @@ func TestDispatcher_WithWildcardMark(t *testing.T) {
 		assert.Equal(t, []string{"h"}, calls)
 	})
 }
+
+// TestDispatcher_ConcurrentListenAndDispatch checks that registering a handler
+// and dispatching an event are safe to run concurrently.
+//
+// The registration changes the structure of the trie, and the dispatch reads
+// it, so without the locks on the reads and the writes they collide: a race
+// on a map ends the process with a runtime error.
+func TestDispatcher_ConcurrentListenAndDispatch(t *testing.T) {
+	t.Parallel()
+
+	d := newDispatcher(t)
+
+	var (
+		mu   sync.Mutex
+		errs []error
+		wg   sync.WaitGroup
+	)
+
+	// The errors are collected and checked after the goroutines are waited
+	// for: a check inside a goroutine must not stop its execution.
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		errs = append(errs, err)
+	}
+
+	for i := range 8 {
+		wg.Go(func() {
+			for range 200 {
+				key := "evt." + strconv.Itoa(i)
+
+				cancel, err := d.Listen(key, func(context.Context, ...any) error { return nil })
+				record(err)
+
+				cancel()
+			}
+		})
+	}
+
+	wg.Go(func() {
+		for range 8 {
+			for range 200 {
+				record(d.Dispatch(t.Context(), "evt.0"))
+			}
+		}
+	})
+
+	wg.Wait()
+
+	assert.Empty(t, errs)
+}
